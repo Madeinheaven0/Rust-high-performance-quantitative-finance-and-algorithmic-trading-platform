@@ -11,6 +11,12 @@ pub enum Side {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Price(pub u64);
 
+impl Price {
+    pub fn to_float(&self) -> f64 {
+        self.0 as f64 / 10_000f64
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Quantity(pub u64);
 
@@ -78,22 +84,26 @@ impl OrderBuilder {
 
         if let Some(id) = self.id {
             order.id = Id(id);
-        } else {
+        }
+        else {
             return Err(BookError::IDMissing);
         }
         if let Some(price) = self.price {
             order.price = Price(price);
-        } else {
+        }
+        else {
             return Err(BookError::PriceMissing);
         }
         if let Some(quantity) = self.quantity {
             order.quantity = Quantity(quantity);
-        } else {
+        }
+        else {
             return Err(BookError::QuantityMissing);
         }
         if let Some(side) = self.side {
             order.side = side
-        } else {
+        }
+        else {
             return Err(BookError::SideMissing);
         }
 

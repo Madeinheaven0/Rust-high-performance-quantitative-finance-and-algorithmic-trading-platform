@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use crate::errors::AnalyticsError;
 use ndarray::{Array1, Array2};
+use quant_book::types::Price;
 
 /// Validated (T x N) price matrix with T >= 2, N >= 1, and strictly positive finite prices.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,4 +309,46 @@ pub struct RiskMetrics {
     pub volatility: PortfolioVolatility,
     pub var: ParametricVar,
     pub expected_shortfall: ExpectedShortfall,
+}
+
+
+#[derive(Debug)]
+pub struct HistoryPrices {
+    pub archive: VecDeque<f64>,
+    pub max_size: usize,
+    pub previous_price: Option<Price>,
+}
+
+impl HistoryPrices {
+    pub fn new(max_size: usize) -> Result<Self, AnalyticsError> {
+        if max_size < 2 {
+            return Err(AnalyticsError::InvalidStepNumber(max_size));
+        }
+
+        Ok(Self {
+            archive: VecDeque::with_capacity(max_size),
+            max_size,
+            previous_price: None,
+        })
+    }
+
+    pub fn archive_price(&mut self, price: Price) {
+        if self.archive.len() >= self.max_size {
+            self.archive.pop_front();
+        }
+        self.archive.push_back(price.to_float());
+        self.previous_price = Some(price);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.archive.len() == self.max_size
+    }
+
+    pub fn to_price_matrix(&self) -> Result<PriceMatrix, AnalyticsError> {
+        let rows = self.archive.len();
+        let data: Vec<f64> = self.archive.iter().copied().collect();
+        let array = Array2::from_shape_vec((rows, 1), data)
+            .map_err(|_| AnalyticsError::InvalidStepNumber(rows))?;
+        PriceMatrix::new(array)
+    }
 }

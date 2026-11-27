@@ -12,7 +12,9 @@ openblas-src = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+rayon = { workspace = true}
 quant_core = { path = "../quant_core" }
+quant_book = { path = "../quant_book"}
 
 [dev-dependencies]
 rstest = { workspace = true }
