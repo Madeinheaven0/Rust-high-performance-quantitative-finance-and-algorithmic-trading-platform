@@ -1,0 +1,17 @@
+[package]
+name = "quant_analytics"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = {workspace = true}
+thiserror = {workspace = true}
+polars = {workspace = true}
+tracing = {workspace = true}
+ndarray = {workspace = true}
+ndarray-linalg = {workspace = true}
+rstest = {workspace = true}
+proptest = {workspace = true}
+quant_book = {path = "../quant_book"}
+quant_core = {path = "../quant_core"}
+quant_math = {path = "../quant_math"}

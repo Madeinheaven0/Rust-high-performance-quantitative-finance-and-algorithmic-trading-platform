@@ -56,7 +56,8 @@ impl LimitOrderBook {
                             trades.push(trade);
                             order.quantity.0 = 0;
                             break;
-                        } else if ask.quantity.0 > order.quantity.0 {
+                        }
+                        else if ask.quantity.0 > order.quantity.0 {
                             let matched_qty = order.quantity.0;
                             ask.quantity.0 -= matched_qty;
 
@@ -70,7 +71,8 @@ impl LimitOrderBook {
                             trades.push(trade);
                             order.quantity.0 = 0;
                             break;
-                        } else {
+                        }
+                        else {
                             let q = ask.quantity.0;
                             let ask_id = ask.id.0;
                             asks_queue.pop_front();
@@ -138,7 +140,8 @@ impl LimitOrderBook {
                             trades.push(trade);
                             order.quantity.0 = 0;
                             break;
-                        } else if bid.quantity.0 > order.quantity.0 {
+                        }
+                        else if bid.quantity.0 > order.quantity.0 {
                             let matched_qty = order.quantity.0;
                             let bid_id = bid.id.0;
                             bid.quantity.0 -= matched_qty;
@@ -153,7 +156,8 @@ impl LimitOrderBook {
                             trades.push(trade);
                             order.quantity.0 = 0;
                             break;
-                        } else {
+                        }
+                        else {
                             let q = bid.quantity.0;
                             let bid_id = bid.id.0;
                             bids_queue.pop_front();
@@ -237,8 +241,113 @@ impl LimitOrderBook {
         Some(*self.asks.keys().max()?)
     }
 
+    #[inline]
+    pub fn best_bid_quantity(&self) -> Option<u64> {
+        if self.bids.is_empty() {
+            return None;
+        }
+        let max = self.bids.keys().max()?.0;
+        let best_qty = self.bids.get(&Reverse(max))?
+            .iter()
+            .map(|ord| ord.quantity.0).sum();
+        Some(best_qty)
+    }
+
+    #[inline]
+    pub fn best_ask_quantity(&self) -> Option<u64> {
+        if self.asks.is_empty() {
+            return None;
+        }
+        let max = self.asks.keys().max()?;
+        let best_qty = self.asks.get(max)?.iter().map(|ord| ord.quantity.0).sum();
+        Some(best_qty)
+    }
+    #[inline]
+    pub fn mid_price(&self) -> Option<f64> {
+        let mid_price = if !self.bids.is_empty() && !self.asks.is_empty() {
+            Some((self.best_ask().unwrap() + self.best_bid().unwrap()) as f64 / 200_000.)
+        }
+        else if self.bids.is_empty() {
+            return None;
+        }
+        else if self.asks.is_empty() {
+            return None;
+        }
+        else {
+            return None
+        };
+
+        mid_price
+    }
+
     pub fn spread(&self) -> Option<u64> {
         Some(self.best_ask()? - self.best_bid()?)
+    }
+
+    pub fn best_volume_ratio(&self) -> Option<f64> {
+        let bid_qty = self.best_ask();
+        let ask_qty = self.best_bid();
+
+        if bid_qty.is_none() || ask_qty.is_none() {
+            return None;
+        }
+
+        Some(bid_qty.unwrap() as f64 / ask_qty.unwrap() as f64)
+    }
+
+    pub fn ask_depth(&self) -> Option<u64> {
+        if self.asks.is_empty() {
+            return None;
+        }
+
+        let depth = self.asks
+            .iter()
+            .map(|(_, value)|
+                value.iter().map(|ord|
+                    ord.quantity.0).sum::<u64>())
+            .sum::<u64>();
+        Some(depth)
+    }
+
+    pub fn bid_depth(&self) -> Option<u64> {
+        if self.bids.is_empty() {
+            return None;
+        }
+
+        let depth = self.bids
+            .iter()
+            .map(|(_, value)|
+                value.iter().map(|ord|
+                    ord.quantity.0).sum::<u64>())
+            .sum::<u64>();
+        Some(depth)
+    }
+
+    pub fn depth_ratio(&self) -> Option<f64> {
+        let bid_depth = self.bid_depth();
+        let ask_depth = self.ask_depth();
+        if bid_depth.is_none() || ask_depth.is_none() {
+            return None;
+        }
+
+        let bid_depth = bid_depth.unwrap();
+        let ask_depth = ask_depth.unwrap();
+        Some(bid_depth as f64 / ask_depth as f64)
+    }
+
+    pub fn imbalance(&self) -> Option<f64> {
+        let bid_depth = self.bid_depth();
+        let ask_depth = self.ask_depth();
+        if bid_depth.is_none() || ask_depth.is_none() {
+            return None;
+        }
+
+        let bid_depth = bid_depth.unwrap() as f64;
+        let ask_depth = ask_depth.unwrap() as f64;
+
+        let imbalance = (bid_depth - ask_depth) / (bid_depth + ask_depth);
+
+        Some(imbalance)
     }
 
     pub fn modify_order(
@@ -283,7 +392,8 @@ impl LimitOrderBook {
                         // Increase in quantity -> Loss of priority (re-injection occurs)
                         needs_reinsertion = true;
                         bid.quantity.0 = q;
-                    } else if q < bid.quantity.0 {
+                    }
+                    else if q < bid.quantity.0 {
                         // Decrease in quantity -> Stays in the same spot! We simply make the adjustment right where it is.
                         bid.quantity.0 = q;
                     }
@@ -330,7 +440,8 @@ impl LimitOrderBook {
                     if q > ask.quantity.0 {
                         needs_reinsertion = true;
                         ask.quantity.0 = q;
-                    } else if q < ask.quantity.0 {
+                    }
+                    else if q < ask.quantity.0 {
                         ask.quantity.0 = q;
                     }
                 }

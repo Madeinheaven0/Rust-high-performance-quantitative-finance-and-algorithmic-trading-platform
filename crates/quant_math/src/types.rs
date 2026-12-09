@@ -312,32 +312,77 @@ pub struct RiskMetrics {
 }
 
 
+/// Rolling price history for `N` assets producing a validated `(T x N)` `PriceMatrix`.
 #[derive(Debug)]
 pub struct HistoryPrices {
-    pub archive: VecDeque<f64>,
+    pub archive: VecDeque<Vec<f64>>,
+    pub latest_prices: Vec<Option<f64>>,
     pub max_size: usize,
-    pub previous_price: Option<Price>,
+    pub n_assets: usize,
 }
 
 impl HistoryPrices {
-    pub fn new(max_size: usize) -> Result<Self, AnalyticsError> {
+    pub fn new(max_size: usize, n_assets: usize) -> Result<Self, AnalyticsError> {
         if max_size < 2 {
             return Err(AnalyticsError::InvalidStepNumber(max_size));
+        }
+        if n_assets < 1 {
+            return Err(AnalyticsError::InvalidStepNumber(n_assets));
         }
 
         Ok(Self {
             archive: VecDeque::with_capacity(max_size),
+            latest_prices: vec![None; n_assets],
             max_size,
-            previous_price: None,
+            n_assets,
         })
     }
 
-    pub fn archive_price(&mut self, price: Price) {
+    /// Updates `asset_idx` with `price` and pushes a synchronized `N`-element snapshot
+    /// once all assets have at least one observed price.
+    pub fn archive_asset_price(&mut self, asset_idx: usize, price: f64) -> Result<bool, AnalyticsError> {
+        if asset_idx >= self.n_assets {
+            return Err(AnalyticsError::DimensionMismatch {
+                expected: self.n_assets,
+                actual: asset_idx + 1,
+            });
+        }
+        if !price.is_finite() || price <= 0.0 {
+            return Err(AnalyticsError::InvalidPrice);
+        }
+
+        self.latest_prices[asset_idx] = Some(price);
+
+        let Some(snapshot) = self
+            .latest_prices
+            .iter()
+            .copied()
+            .collect::<Option<Vec<f64>>>()
+        else {
+            return Ok(false);
+        };
+
+        self.push_snapshot(snapshot)?;
+        Ok(true)
+    }
+
+    /// Pushes a complete `N`-asset price snapshot into the rolling window.
+    pub fn push_snapshot(&mut self, snapshot: Vec<f64>) -> Result<(), AnalyticsError> {
+        if snapshot.len() != self.n_assets {
+            return Err(AnalyticsError::DimensionMismatch {
+                expected: self.n_assets,
+                actual: snapshot.len(),
+            });
+        }
+        if snapshot.iter().any(|&p| !p.is_finite() || p <= 0.0) {
+            return Err(AnalyticsError::InvalidPrice);
+        }
+
         if self.archive.len() >= self.max_size {
             self.archive.pop_front();
         }
-        self.archive.push_back(price.to_float());
-        self.previous_price = Some(price);
+        self.archive.push_back(snapshot);
+        Ok(())
     }
 
     pub fn is_full(&self) -> bool {
@@ -346,8 +391,12 @@ impl HistoryPrices {
 
     pub fn to_price_matrix(&self) -> Result<PriceMatrix, AnalyticsError> {
         let rows = self.archive.len();
-        let data: Vec<f64> = self.archive.iter().copied().collect();
-        let array = Array2::from_shape_vec((rows, 1), data)
+        let cols = self.n_assets;
+        let mut flat = Vec::with_capacity(rows * cols);
+        for row in &self.archive {
+            flat.extend_from_slice(row);
+        }
+        let array = Array2::from_shape_vec((rows, cols), flat)
             .map_err(|_| AnalyticsError::InvalidStepNumber(rows))?;
         PriceMatrix::new(array)
     }

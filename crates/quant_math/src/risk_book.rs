@@ -23,64 +23,74 @@ pub struct RiskThresholds {
     pub min_elapsed: Duration,
 }
 
-/// Orchestrator tracking state linked to the order book for a single asset (`N = 1`).
+/// Multi-asset risk monitor tracking `N` order books and a `(T x N)` price matrix.
 #[derive(Debug)]
 pub struct BookRiskMonitor {
     pub history: HistoryPrices,
-    pub last_triggered_price: Option<f64>,
+    pub last_triggered_prices: Vec<Option<f64>>,
     pub last_book_depth: Option<u64>,
     pub last_trigger_time: Option<Instant>,
     pub thresholds: RiskThresholds,
 }
 
 impl BookRiskMonitor {
-    pub fn new(history_size: usize, thresholds: RiskThresholds) -> Result<Self, AnalyticsError> {
+    pub fn new(
+        history_size: usize,
+        n_assets: usize,
+        thresholds: RiskThresholds,
+    ) -> Result<Self, AnalyticsError> {
         Ok(Self {
-            history: HistoryPrices::new(history_size)?,
-            last_triggered_price: None,
+            history: HistoryPrices::new(history_size, n_assets)?,
+            last_triggered_prices: vec![None; n_assets],
             last_book_depth: None,
             last_trigger_time: None,
             thresholds,
         })
     }
 
-    /// Records a price in the rolling history window (`max_size` enforced by `HistoryPrices`).
-    pub fn save_price(&mut self, price: Price) {
-        self.history.archive_price(price);
+    pub fn save_asset_price(&mut self, asset_idx: usize, price: f64) -> Result<bool, AnalyticsError> {
+        self.history.archive_asset_price(asset_idx, price)
     }
 
-    /// Calculates the total quantity available across the bids and asks in the order book.
-    pub fn total_book_depth(book: &LimitOrderBook) -> u64 {
-        let bids_qty: u64 = book
-            .bids
-            .values()
-            .flat_map(|q| q.iter())
-            .map(|o| o.quantity.0)
-            .sum();
-        let asks_qty: u64 = book
-            .asks
-            .values()
-            .flat_map(|q| q.iter())
-            .map(|o| o.quantity.0)
-            .sum();
-        bids_qty.saturating_add(asks_qty)
+    pub fn total_books_depth(books: &[&LimitOrderBook]) -> u64 {
+        books.iter().fold(0_u64, |acc, book| {
+            let bids_qty: u64 = book
+                .bids
+                .values()
+                .flat_map(|q| q.iter())
+                .map(|o| o.quantity.0)
+                .sum();
+            let asks_qty: u64 = book
+                .asks
+                .values()
+                .flat_map(|q| q.iter())
+                .map(|o| o.quantity.0)
+                .sum();
+            acc.saturating_add(bids_qty.saturating_add(asks_qty))
+        })
     }
 
-    /// Alert if the relative price change exceeds `threshold`.
-    pub fn alert_price_change(actual: f64, previous: f64, threshold: f64) -> bool {
-        if previous <= 0.0 || !actual.is_finite() || !previous.is_finite() {
-            return false;
-        }
-        ((actual - previous) / previous).abs() >= threshold
+    pub fn alert_any_price_change(
+        current_prices: &[f64],
+        previous_prices: &[Option<f64>],
+        threshold: f64,
+    ) -> bool {
+        current_prices
+            .iter()
+            .zip(previous_prices.iter())
+            .any(|(&actual, prev_opt)| match prev_opt {
+                Some(prev) if prev > &0.0 && actual.is_finite() && prev.is_finite() => {
+                    ((actual - prev) / prev).abs() >= threshold
+                }
+                _ => false,
+            })
     }
 
-    /// Alert if the total volume of trades exceeds `threshold`.
     pub fn alert_liquidity_change(trades: &[Trade], threshold: u64) -> bool {
         let total_qty: u64 = trades.iter().map(|t| t.quantity.0).sum();
         total_qty >= threshold
     }
 
-    /// Alert if the total depth of the order book has changed by at least `threshold` (in proportional terms).
     pub fn alert_depth_change(current_depth: u64, previous_depth: Option<u64>, threshold: f64) -> bool {
         match previous_depth {
             None => false,
@@ -92,7 +102,6 @@ impl BookRiskMonitor {
         }
     }
 
-    /// Alert if the time elapsed since `last_time` is greater than or equal to `min_elapsed`.
     pub fn alert_elapsed_time(last_time: Option<Instant>, min_elapsed: Duration, now: Instant) -> bool {
         match last_time {
             None => true,
@@ -100,43 +109,37 @@ impl BookRiskMonitor {
         }
     }
 
-    /// Indicates whether the archive has reached its target capacity (`max_size`).
-    pub fn archive_full(history: &HistoryPrices) -> bool {
-        history.is_full()
-    }
-
-    /// Builds a validated `(T x 1)` `PriceMatrix` from the current price history.
     pub fn build_price_matrix(&self) -> Result<PriceMatrix, AnalyticsError> {
         self.history.to_price_matrix()
     }
 
-    /// Evaluates whether the current event warrants a risk recalculation.
-    #[instrument(skip(self, book, trades), fields(trades_count = trades.len(), history_len = self.history.archive.len()))]
+    #[instrument(skip(self, books, trades, current_prices), fields(trades_count = trades.len(), n_assets = self.history.n_assets))]
     pub fn should_recalculate(
         &mut self,
-        book: &LimitOrderBook,
+        books: &[&LimitOrderBook],
         trades: &[Trade],
-        current_price_f64: f64,
+        current_prices: &[f64],
         now: Instant,
-    ) -> bool {
-        let current_depth = Self::total_book_depth(book);
+    ) -> Result<bool, AnalyticsError> {
+        if current_prices.len() != self.history.n_assets {
+            return Err(AnalyticsError::DimensionMismatch {
+                expected: self.history.n_assets,
+                actual: current_prices.len(),
+            });
+        }
 
-        let price_alert = self
-            .last_triggered_price
-            .map(|prev| {
-                Self::alert_price_change(current_price_f64, prev, self.thresholds.price_change_pct)
-            })
-            .unwrap_or(false);
-
-        let liquidity_alert =
-            Self::alert_liquidity_change(trades, self.thresholds.min_trade_volume);
-
+        let current_depth = Self::total_books_depth(books);
+        let price_alert = Self::alert_any_price_change(
+            current_prices,
+            &self.last_triggered_prices,
+            self.thresholds.price_change_pct,
+        );
+        let liquidity_alert = Self::alert_liquidity_change(trades, self.thresholds.min_trade_volume);
         let depth_alert = Self::alert_depth_change(
             current_depth,
             self.last_book_depth,
             self.thresholds.depth_change_pct,
         );
-
         let time_alert =
             Self::alert_elapsed_time(self.last_trigger_time, self.thresholds.min_elapsed, now);
 
@@ -149,22 +152,23 @@ impl BookRiskMonitor {
             time_alert,
             current_depth,
             triggered,
-            "Evaluation of order book alerts"
+            "Multi-asset alert evaluation"
         );
 
         if triggered {
-            self.last_triggered_price = Some(current_price_f64);
+            for (slot, &p) in self.last_triggered_prices.iter_mut().zip(current_prices.iter()) {
+                *slot = Some(p);
+            }
             self.last_book_depth = Some(current_depth);
             self.last_trigger_time = Some(now);
-            info!("Major update detected: risk recalculation triggered");
+            info!("Major multi-asset update detected: risk recalculation triggered");
         } else {
-            warn!("Minor update ignored");
+            warn!("Minor multi-asset update ignored");
         }
 
-        triggered
+        Ok(triggered)
     }
 
-    /// Computes risk metrics in parallel across multiple time horizons using `rayon`.
     #[instrument(skip(self, weights, horizons), fields(horizons_count = horizons.len()))]
     pub fn compute_risk_parallel(
         &self,
@@ -174,6 +178,13 @@ impl BookRiskMonitor {
         horizons: &[f64],
     ) -> Result<Vec<(f64, RiskMetrics)>, AnalyticsError> {
         let price_matrix = self.build_price_matrix()?;
+        if weights.len() != price_matrix.n_cols() {
+            return Err(AnalyticsError::DimensionMismatch {
+                expected: price_matrix.n_cols(),
+                actual: weights.len(),
+            });
+        }
+
         let returns = log_returns(&price_matrix)?;
         let cov = covariance_matrix(returns)?;
         let var = portfolio_variance(weights.clone(), cov.clone())?;
@@ -182,7 +193,7 @@ impl BookRiskMonitor {
         info!(
             rows = price_matrix.n_rows(),
             cols = price_matrix.n_cols(),
-            "Launching parallel horizon risk computation"
+            "Launching parallel multi-asset horizon risk computation"
         );
 
         horizons
@@ -196,14 +207,7 @@ impl BookRiskMonitor {
                 };
                 let p_var = parametric_var(vol, z, horizon)?;
                 let es = expected_shortfall(vol, params)?;
-                let metrics = metrics_risk(
-                    cov.clone(),
-                    var,
-                    vol,
-                    p_var,
-                    es,
-                    params,
-                )?;
+                let metrics = metrics_risk(cov.clone(), var, vol, p_var, es, params)?;
                 Ok((h_raw, metrics))
             })
             .collect()
@@ -211,19 +215,18 @@ impl BookRiskMonitor {
 }
 
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
-    use quant_book::types::{OrderBuilder, Quantity, Side, TradeBuilder};
+    use quant_book::types::{OrderBuilder, Side, TradeBuilder};
     use rstest::rstest;
 
     fn sample_thresholds() -> RiskThresholds {
         RiskThresholds {
-            price_change_pct: 0.02,       // 2.0% move
-            min_trade_volume: 10,         // 10 units total executed
-            depth_change_pct: 0.25,       // 25% total depth shift
+            price_change_pct: 0.02, // 2.0% move
+            min_trade_volume: 10,   // 10 units total executed
+            depth_change_pct: 0.25, // 25% total depth shift
             min_elapsed: Duration::from_secs(5),
         }
     }
@@ -263,26 +266,44 @@ mod tests {
         book
     }
 
-    // --- 1. Rolling HistoryPrices Tests ---
+    // --- 1. Rolling HistoryPrices Tests (N = 1 and N > 1) ---
 
     #[test]
-    fn rolling_history_evicts_oldest_and_builds_t_by_one_matrix() {
-        let mut monitor = BookRiskMonitor::new(3, sample_thresholds()).unwrap();
-        assert!(!BookRiskMonitor::archive_full(&monitor.history));
+    fn rolling_history_single_asset_evicts_oldest_and_builds_t_by_one_matrix() {
+        let mut monitor = BookRiskMonitor::new(3, 1, sample_thresholds()).unwrap();
+        assert!(!monitor.history.is_full());
 
-        for p in [100_u64, 102, 104, 106] {
-            monitor.save_price(Price(p));
+        for p in [100.0, 102.0, 104.0, 106.0] {
+            let pushed = monitor.save_asset_price(0, p).unwrap();
+            assert!(pushed);
         }
 
-        assert!(BookRiskMonitor::archive_full(&monitor.history));
+        assert!(monitor.history.is_full());
         assert_eq!(monitor.history.archive.len(), 3);
-
-        let expected: Vec<f64> = monitor.history.archive.iter().copied().collect();
-        assert_eq!(expected.len(), 3);
 
         let matrix = monitor.build_price_matrix().unwrap();
         assert_eq!(matrix.n_rows(), 3);
         assert_eq!(matrix.n_cols(), 1);
+    }
+
+    #[test]
+    fn rolling_history_multi_asset_syncs_snapshots_and_builds_t_by_n_matrix() {
+        let mut monitor = BookRiskMonitor::new(3, 2, sample_thresholds()).unwrap();
+
+        // Only asset 0 seen so far -> snapshot not complete yet
+        assert!(!monitor.save_asset_price(0, 100.0).unwrap());
+        // Now asset 1 is seen -> first (100.0, 200.0) snapshot pushed
+        assert!(monitor.save_asset_price(1, 200.0).unwrap());
+
+        // Subsequent asynchronous updates carry forward latest known prices
+        assert!(monitor.save_asset_price(0, 101.0).unwrap());
+        assert!(monitor.save_asset_price(1, 202.0).unwrap());
+        assert!(monitor.save_asset_price(0, 103.0).unwrap());
+
+        assert!(monitor.history.is_full());
+        let matrix = monitor.build_price_matrix().unwrap();
+        assert_eq!(matrix.n_rows(), 3);
+        assert_eq!(matrix.n_cols(), 2);
     }
 
     // --- 2. Price Change Alert Tests ---
@@ -301,19 +322,33 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(
-            BookRiskMonitor::alert_price_change(actual, previous, threshold),
+            BookRiskMonitor::alert_any_price_change(&[actual], &[Some(previous)], threshold),
             expected
         );
+    }
+
+    #[test]
+    fn multi_asset_price_alert_triggers_if_any_asset_crosses_threshold() {
+        let prev = vec![Some(100.0), Some(200.0)];
+        // Asset 0 moves +0.5%, Asset 1 moves +2.5% (>= 2.0%) -> true
+        assert!(BookRiskMonitor::alert_any_price_change(
+            &[100.5, 205.0],
+            &prev,
+            0.02
+        ));
+        // Both move less than 2.0% -> false
+        assert!(!BookRiskMonitor::alert_any_price_change(
+            &[101.0, 202.0],
+            &prev,
+            0.02
+        ));
     }
 
     // --- 3. Trade Liquidity Alert Tests ---
 
     #[test]
     fn liquidity_alert_sums_trade_quantities() {
-        let trades = vec![
-            make_trade(1, 100, 4),
-            make_trade(2, 101, 6),
-        ];
+        let trades = vec![make_trade(1, 100, 4), make_trade(2, 101, 6)];
         assert!(BookRiskMonitor::alert_liquidity_change(&trades, 10));
         assert!(!BookRiskMonitor::alert_liquidity_change(&trades, 11));
         assert!(!BookRiskMonitor::alert_liquidity_change(&[], 1));
@@ -323,16 +358,16 @@ mod tests {
 
     #[test]
     fn depth_alert_tracks_relative_total_book_quantity() {
-        let book_initial = seed_book_with_depth(50, 50); // total = 100
-        let depth_initial = BookRiskMonitor::total_book_depth(&book_initial);
+        let book_a = seed_book_with_depth(30, 20); // 50
+        let book_b = seed_book_with_depth(25, 25); // 50
+        let depth_initial = BookRiskMonitor::total_books_depth(&[&book_a, &book_b]);
         assert_eq!(depth_initial, 100);
 
-        // No prior baseline -> false
         assert!(!BookRiskMonitor::alert_depth_change(depth_initial, None, 0.25));
 
         // 20% drop (100 -> 80) is below 25% threshold -> false
-        let book_small_drop = seed_book_with_depth(40, 40); // total = 80
-        let depth_small = BookRiskMonitor::total_book_depth(&book_small_drop);
+        let book_small_drop = seed_book_with_depth(40, 40);
+        let depth_small = BookRiskMonitor::total_books_depth(&[&book_small_drop]);
         assert!(!BookRiskMonitor::alert_depth_change(
             depth_small,
             Some(depth_initial),
@@ -340,8 +375,8 @@ mod tests {
         ));
 
         // 30% drop (100 -> 70) meets 25% threshold -> true
-        let book_large_drop = seed_book_with_depth(30, 40); // total = 70
-        let depth_large = BookRiskMonitor::total_book_depth(&book_large_drop);
+        let book_large_drop = seed_book_with_depth(30, 40);
+        let depth_large = BookRiskMonitor::total_books_depth(&[&book_large_drop]);
         assert!(BookRiskMonitor::alert_depth_change(
             depth_large,
             Some(depth_initial),
@@ -356,17 +391,12 @@ mod tests {
         let t0 = Instant::now();
         let min_elapsed = Duration::from_millis(500);
 
-        // First observation has no prior trigger -> true
         assert!(BookRiskMonitor::alert_elapsed_time(None, min_elapsed, t0));
-
-        // 499ms later -> false
         assert!(!BookRiskMonitor::alert_elapsed_time(
             Some(t0),
             min_elapsed,
             t0 + Duration::from_millis(499)
         ));
-
-        // 500ms later -> true
         assert!(BookRiskMonitor::alert_elapsed_time(
             Some(t0),
             min_elapsed,
@@ -377,34 +407,56 @@ mod tests {
     // --- 6. Combined Orchestration & Parallel Risk Calculation ---
 
     #[test]
-    fn should_recalculate_updates_state_and_runs_parallel_risk() {
-        let mut monitor = BookRiskMonitor::new(5, sample_thresholds()).unwrap();
-        let book = seed_book_with_depth(50, 50);
+    fn should_recalculate_updates_state_and_runs_parallel_risk_multi_asset() {
+        let mut monitor = BookRiskMonitor::new(5, 2, sample_thresholds()).unwrap();
+        let book_0 = seed_book_with_depth(50, 50);
+        let book_1 = seed_book_with_depth(50, 50);
         let t0 = Instant::now();
 
-        for p in [100_u64, 101, 99, 100, 101] {
-            monitor.save_price(Price(p));
+        let snapshots = [
+            [100.0, 200.0],
+            [101.0, 199.0],
+            [99.0, 201.0],
+            [100.5, 202.0],
+            [101.0, 203.0],
+        ];
+        for [p0, p1] in snapshots {
+            monitor.save_asset_price(0, p0).unwrap();
+            monitor.save_asset_price(1, p1).unwrap();
         }
 
-        // First call triggers immediately due to initial elapsed-time alert
-        let triggered_first = monitor.should_recalculate(&book, &[], 101.0, t0);
+        let triggered_first = monitor
+            .should_recalculate(&[&book_0, &book_1], &[], &[101.0, 203.0], t0)
+            .unwrap();
         assert!(triggered_first);
-        assert_eq!(monitor.last_triggered_price, Some(101.0));
-        assert_eq!(monitor.last_book_depth, Some(100));
+        assert_eq!(monitor.last_triggered_prices, vec![Some(101.0), Some(203.0)]);
+        assert_eq!(monitor.last_book_depth, Some(200));
         assert_eq!(monitor.last_trigger_time, Some(t0));
 
-        // Immediate follow-up with tiny price move, zero trade volume, same depth, < min_elapsed -> false
-        let triggered_second = monitor.should_recalculate(
-            &book,
-            &[],
-            101.2,
-            t0 + Duration::from_millis(100),
-        );
+        // Follow-up within min_elapsed with small moves -> false
+        let triggered_second = monitor
+            .should_recalculate(
+                &[&book_0, &book_1],
+                &[],
+                &[101.1, 203.2],
+                t0 + Duration::from_millis(100),
+            )
+            .unwrap();
         assert!(!triggered_second);
 
-        let weights = Weights::new(array![1.0]).unwrap();
+        // Mismatched weights length is rejected
+        let bad_weights = Weights::new(array![1.0]).unwrap();
         let z = ConfidenceZ::new(1.6448536269514722).unwrap();
         let alpha = ConfidenceAlpha::new(0.95).unwrap();
+        assert!(matches!(
+            monitor.compute_risk_parallel(&bad_weights, z, alpha, &[1.0, 4.0]),
+            Err(AnalyticsError::DimensionMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+
+        let weights = Weights::equal_weights(2).unwrap();
         let results = monitor
             .compute_risk_parallel(&weights, z, alpha, &[1.0, 4.0])
             .unwrap();
